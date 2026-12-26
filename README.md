@@ -76,12 +76,12 @@ Then register the `medical` toolset in `<hermes-agent>/toolsets.py`:
 ## Verify
 
 ```bash
-cd tools
 python3 -c "
-import importlib, tools.registry as reg
-for m in ['pspp_tool','statsmodels_tool','sem_tool','irt_tool','medical_ext_tool']:
-    importlib.import_module(m)
-print('medical_ext OK:', reg.registry.get_entry('medical_ext').toolset)
+import sys; sys.path.insert(0, 'tools')
+import importlib
+mods = {m: importlib.import_module(m) for m in
+        ['pspp_tool','statsmodels_tool','sem_tool','irt_tool','medical_ext_tool']}
+print('medical_ext OK:', mods['medical_ext_tool'].registry.get_entry('medical_ext').toolset)
 "
 ```
 

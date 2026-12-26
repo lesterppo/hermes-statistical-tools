@@ -41,20 +41,57 @@ def _err(msg: str) -> str:
 
 
 def _parse_csv(csv_data: str) -> Dict[str, list]:
-    reader = csv.DictReader(io.StringIO(csv_data.strip()))
-    cols = {name: [] for name in reader.fieldnames or []}
-    for row in reader:
-        for name in cols:
+    # Strict parsing: ragged rows / unclosed quotes are errors, never
+    # silently dropped (a dropped row silently changes every statistic).
+    try:
+        rows = [r for r in csv.reader(io.StringIO(csv_data.strip()), strict=True) if r]
+    except csv.Error as e:
+        raise ValueError(f"CSV parse error: {e}") from e
+    if not rows:
+        return {}
+    header = rows[0]
+    if len(set(header)) != len(header):
+        raise ValueError(f"CSV parse error: duplicate column names {header}")
+    cols = {name: [] for name in header}
+    for i, row in enumerate(rows[1:], start=2):
+        if len(row) != len(header):
+            raise ValueError(
+                f"CSV parse error: row {i} has {len(row)} fields, expected {len(header)}")
+        for name, raw in zip(header, row):
+            if raw.strip().lower() in ("", "na", "n/a", "nan", "null", "none", "."):
+                cols[name].append(None)
+                continue
             try:
-                v = float(row[name])
+                v = float(raw)
             except (ValueError, TypeError):
-                v = row[name] if row[name] else None
+                v = raw
             cols[name].append(v)
     for name in cols:
         numeric = sum(1 for v in cols[name] if isinstance(v, (int, float)))
         if numeric > len(cols[name]) * 0.8:
             cols[name] = [float(v) if isinstance(v, (int, float)) else float('nan') for v in cols[name]]
     return cols
+
+
+def _safe_exp(v: float):
+    """exp() that returns None instead of OverflowError for huge coefficients
+    (e.g. logistic separation, where OR is effectively infinite)."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(f) or f > 50:
+        return None
+    return math.exp(f)
+
+
+def _var_list(v: Any) -> list:
+    """Normalise a variable argument: "base" -> ["base"], list stays list."""
+    if isinstance(v, str):
+        return [v] if v else []
+    if isinstance(v, (list, tuple)):
+        return list(v)
+    return []
 
 
 def _valid(v: Any) -> bool:
@@ -68,6 +105,21 @@ def _valid(v: Any) -> bool:
 def _arr(col: list) -> np.ndarray:
     vals = [float(x) for x in col if x is not None and not (isinstance(x, float) and math.isnan(x))]
     return np.array(vals, dtype=np.float64)
+
+
+def _paired_arrays(cols: dict, names: list) -> List[np.ndarray]:
+    """Listwise-complete aligned arrays for multi-column analyses.
+
+    Dropping missing values per column independently (via _arr) shifts rows
+    and silently misaligns pairs whenever missingness differs by column.
+    """
+    cols_list = [cols[name] for name in names]
+    n = min(len(c) for c in cols_list) if cols_list else 0
+    keep = [i for i in range(n)
+            if all(isinstance(c[i], (int, float)) and not math.isnan(c[i])
+                   for c in cols_list)]
+    return [np.array([float(c[i]) for i in keep], dtype=np.float64)
+            for c in cols_list]
 
 
 def _groups(col: list, group_var: list, target_groups: list) -> List[np.ndarray]:
@@ -89,17 +141,15 @@ def _unique_groups(cols: dict, a: str) -> list:
 def _rnd(val, ndigits=4):
     if val is None or (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
         return None
-    if isinstance(val, (np.floating, np.integer)):
-        f = float(val)
-        if math.isnan(f) or math.isinf(f):
-            return None
-        return round(f, ndigits)
     try:
         f = float(val)
     except (ValueError, TypeError):
         return None
     if math.isnan(f) or math.isinf(f):
         return None
+    if f != 0 and abs(f) < 10 ** -ndigits:
+        # Preserve tiny values (e.g. p=5.9e-07) instead of rounding to 0.0
+        return float(f"{f:.3g}")
     try:
         return round(f, ndigits)
     except (ValueError, TypeError, OverflowError):
@@ -187,13 +237,14 @@ def _p_adjust(p_values: list, method: str = "bonferroni") -> list:
 
 def _do_descriptives(cols: dict, args: dict) -> dict:
     """Descriptive statistics for listed variables."""
-    variables = args.get("v", [])
+    variables = _var_list(args.get("v", []))
     if not variables:
         return {"e": "v (variable list) required"}
+    missing = [v for v in variables if v not in cols]
+    if missing:
+        return {"e": f"Variables not found: {missing}"}
     result = []
     for var in variables:
-        if var not in cols:
-            continue
         vals = _arr(cols[var])
         if len(vals) == 0:
             result.append({"n": var, "N": 0})
@@ -210,7 +261,7 @@ def _do_descriptives(cols: dict, args: dict) -> dict:
 
 def _do_frequencies(cols: dict, args: dict) -> dict:
     """Frequency table for a variable."""
-    a = args.get("a", "")
+    a = args.get("a", "") or (args.get("v", "") if isinstance(args.get("v", ""), str) else "")
     if not a or a not in cols:
         return {"e": "a (variable) required"}
     counts = {}
@@ -229,13 +280,14 @@ def _do_frequencies(cols: dict, args: dict) -> dict:
 
 def _do_examine(cols: dict, args: dict) -> dict:
     """EXAMINE — normality tests (Shapiro-Wilk), percentiles, skewness, kurtosis."""
-    variables = args.get("v", [])
+    variables = _var_list(args.get("v", []))
     if not variables:
         return {"e": "v (variable list) required"}
+    missing = [v for v in variables if v not in cols]
+    if missing:
+        return {"e": f"Variables not found: {missing}"}
     result = []
     for var in variables:
-        if var not in cols:
-            continue
         vals = _arr(cols[var])
         n = len(vals)
         if n < 3:
@@ -347,8 +399,11 @@ def _do_crosstab(cols: dict, args: dict) -> dict:
     # Odds ratio (2x2 only) — use Haldane-Anscombe correction for zero cells
     if obs.shape == (2, 2):
         a_v, b_v, c_v, d_v = obs[0, 0], obs[0, 1], obs[1, 0], obs[1, 1]
-        if b_v == 0 or c_v == 0:
+        if 0 in (a_v, b_v, c_v, d_v):
+            # Haldane-Anscombe: any zero cell (numerator zeros previously
+            # crashed on log(0); denominator zeros were already corrected)
             a_v += 0.5; b_v += 0.5; c_v += 0.5; d_v += 0.5
+            result["OR_corrected"] = True
         if b_v > 0 and c_v > 0:
             or_val = (a_v * d_v) / (b_v * c_v)
             se = math.sqrt(1 / a_v + 1 / b_v + 1 / c_v + 1 / d_v)
@@ -402,9 +457,11 @@ def _do_ttest(cols: dict, args: dict) -> dict:
         "n1": n1, "n2": n2,
         "m1": _rnd(float(np.mean(grps[0]))), "m2": _rnd(float(np.mean(grps[1]))),
         "sd1": _rnd(float(np.std(grps[0], ddof=1))), "sd2": _rnd(float(np.std(grps[1], ddof=1))),
-        "t": _rnd(t), "df": _rnd(df), "p": _rnd(p),
+        # t negated so sign(t) == sign(md) == sign(d): all are g2-g1
+        "t": _rnd(-t), "df": _rnd(df), "p": _rnd(p),
         "d": _cohens_d(grps[0], grps[1]),
         "md": _rnd(md), "ci_l": _rnd(ci[0]), "ci_u": _rnd(ci[1]),
+        "dir": "g2-g1",
     }
 
 
@@ -413,14 +470,21 @@ def _do_pttest(cols: dict, args: dict) -> dict:
     a, v = args.get("a", ""), args.get("v", "")
     if not a or not v or a not in cols or v not in cols:
         return {"e": "a (var1), v (var2) required"}
-    x1, x2 = _arr(cols[a]), _arr(cols[v])
+    x1, x2 = _paired_arrays(cols, [a, v])
     n = min(len(x1), len(x2))
     if n < 3:
         return {"e": "Need ≥3 pairs"}
-    t, p = scipy_stats.ttest_rel(x1[:n], x2[:n])
     diff = x1[:n] - x2[:n]
     sd_diff = float(np.std(diff, ddof=1)) if n > 1 else 0.0
-    d = float(np.mean(diff) / sd_diff) if sd_diff > 0 else 0.0
+    if sd_diff < 1e-9:
+        # (Near-)constant difference: t/d are undefined (division by zero), not 1e16
+        return {"n": n, "m1": _rnd(float(np.mean(x1[:n]))),
+                "m2": _rnd(float(np.mean(x2[:n]))),
+                "t": None, "df": n - 1, "p": None, "d": None,
+                "md": _rnd(float(np.mean(diff))),
+                "warn": "zero variance in paired differences"}
+    t, p = scipy_stats.ttest_rel(x1[:n], x2[:n])
+    d = float(np.mean(diff) / sd_diff)
     return {
         "n": n, "m1": _rnd(float(np.mean(x1[:n]))), "m2": _rnd(float(np.mean(x2[:n]))),
         "t": _rnd(t), "df": n - 1, "p": _rnd(p), "d": _rnd(d),
@@ -552,7 +616,7 @@ def _do_wilcoxon(cols: dict, args: dict) -> dict:
     a, v, mu = args.get("a", ""), args.get("v", ""), args.get("mu")
     if a and v and a in cols and v in cols:
         # Paired
-        x1, x2 = _arr(cols[a]), _arr(cols[v])
+        x1, x2 = _paired_arrays(cols, [a, v])
         n = min(len(x1), len(x2))
         W, p = scipy_stats.wilcoxon(x1[:n], x2[:n])
         return {"n": n, "W": _rnd(W), "p": _rnd(p), "type": "paired"}
@@ -567,13 +631,13 @@ def _do_wilcoxon(cols: dict, args: dict) -> dict:
 
 def _do_friedman(cols: dict, args: dict) -> dict:
     """Friedman test (repeated measures non-parametric)."""
-    variables = args.get("v", [])
+    variables = _var_list(args.get("v", []))
     if not variables or len(variables) < 2:
         return {"e": "v (2+ repeated measure variables) required"}
     for var in variables:
         if var not in cols:
             return {"e": f"Variable '{var}' not found"}
-    arrays = [_arr(cols[v]) for v in variables]
+    arrays = _paired_arrays(cols, variables)
     n = min(len(a) for a in arrays)
     if n < 3:
         return {"e": "Need ≥3 subjects"}
@@ -586,7 +650,7 @@ def _do_sign_test(cols: dict, args: dict) -> dict:
     a, v = args.get("a", ""), args.get("v", "")
     if not a or not v or a not in cols or v not in cols:
         return {"e": "a (var1), v (var2) required"}
-    x1, x2 = _arr(cols[a]), _arr(cols[v])
+    x1, x2 = _paired_arrays(cols, [a, v])
     n = min(len(x1), len(x2))
     diff = x1[:n] - x2[:n]
     pos = int(np.sum(diff > 0))
@@ -650,13 +714,13 @@ def _do_runs_test(cols: dict, args: dict) -> dict:
 
 def _do_correlation(cols: dict, args: dict) -> dict:
     """Pearson correlation matrix."""
-    variables = args.get("v", [])
+    variables = _var_list(args.get("v", []))
     if not variables or len(variables) < 2:
         return {"e": "v (2+ variables) required"}
     for var in variables:
         if var not in cols:
             return {"e": f"Variable '{var}' not found"}
-    arrays = [_arr(cols[v]) for v in variables]
+    arrays = _paired_arrays(cols, variables)
     n = min(len(a) for a in arrays)
     arrays = [a[:n] for a in arrays]
     pairs = []
@@ -669,13 +733,13 @@ def _do_correlation(cols: dict, args: dict) -> dict:
 
 def _do_spearman(cols: dict, args: dict) -> dict:
     """Spearman rank correlation matrix."""
-    variables = args.get("v", [])
+    variables = _var_list(args.get("v", []))
     if not variables or len(variables) < 2:
         return {"e": "v (2+ variables) required"}
     for var in variables:
         if var not in cols:
             return {"e": f"Variable '{var}' not found"}
-    arrays = [_arr(cols[v]) for v in variables]
+    arrays = _paired_arrays(cols, variables)
     n = min(len(a) for a in arrays)
     arrays = [a[:n] for a in arrays]
     pairs = []
@@ -688,7 +752,7 @@ def _do_spearman(cols: dict, args: dict) -> dict:
 
 def _do_partial_corr(cols: dict, args: dict) -> dict:
     """Partial correlation (control for one or more variables)."""
-    variables = args.get("v", [])
+    variables = _var_list(args.get("v", []))
     controls = args.get("c", [])
     if not variables or not controls:
         return {"e": "v (variables) and c (control variables) required"}
@@ -696,7 +760,7 @@ def _do_partial_corr(cols: dict, args: dict) -> dict:
     for var in all_vars:
         if var not in cols:
             return {"e": f"Variable '{var}' not found"}
-    arrays = [_arr(cols[v]) for v in all_vars]
+    arrays = _paired_arrays(cols, all_vars)
     n = min(len(a) for a in arrays)
     arrays = [a[:n] for a in arrays]
     data = np.column_stack(arrays)
@@ -747,8 +811,8 @@ def _do_regression(cols: dict, args: dict) -> dict:
     for pv in predictors:
         if pv not in cols:
             return {"e": f"Predictor '{pv}' not found"}
-    y = _arr(cols[o])
-    X_cols = [_arr(cols[pv]) for pv in predictors]
+    _al = _paired_arrays(cols, [o] + list(predictors))
+    y, X_cols = _al[0], _al[1:]
     n = min(len(y), *(len(x) for x in X_cols))
     y = y[:n]
     X_cols = [x[:n] for x in X_cols]
@@ -810,13 +874,14 @@ def _do_logistic(cols: dict, args: dict) -> dict:
     for pv in predictors:
         if pv not in cols:
             return {"e": f"Predictor '{pv}' not found"}
-    y_raw = _arr(cols[o])
+    _al = _paired_arrays(cols, [o] + list(predictors))
+    y_raw = _al[0]
     y_unique = sorted(set(int(v) for v in y_raw if not math.isnan(v)))
     if len(y_unique) != 2:
         return {"e": f"Outcome must be binary (2 unique values), got {y_unique}"}
     lo, hi = y_unique
     y = np.array([1.0 if v == hi else 0.0 for v in y_raw])
-    X_cols = [_arr(cols[pv]) for pv in predictors]
+    X_cols = _al[1:]
     n = min(len(y), *(len(x) for x in X_cols))
     y = y[:n]
     X = _design_matrix([x[:n] for x in X_cols], add_intercept=True)
@@ -867,7 +932,7 @@ def _do_logistic(cols: dict, args: dict) -> dict:
             coefs.append({
                 "n": name, "B": _rnd(beta[i]), "SE": _rnd(se[i]),
                 "z": _rnd(z_vals[i]), "p": _rnd(p_vals[i]),
-                "OR": _rnd(math.exp(beta[i])),
+                "OR": _rnd(_safe_exp(beta[i])),
             })
     result = {
         "n": n, "R2_mcfadden": _rnd(mcfadden_R2),
@@ -893,7 +958,7 @@ def _do_logistic(cols: dict, args: dict) -> dict:
 
 def _do_factor(cols: dict, args: dict) -> dict:
     """Principal Component Analysis with varimax rotation."""
-    variables = args.get("v", [])
+    variables = _var_list(args.get("v", []))
     n_in = args.get("n", 0)
     try:
         n_in = int(n_in) if n_in else 0
@@ -908,7 +973,7 @@ def _do_factor(cols: dict, args: dict) -> dict:
     for var in variables:
         if var not in cols:
             return {"e": f"Variable '{var}' not found"}
-    arrays = [_arr(cols[v]) for v in variables]
+    arrays = _paired_arrays(cols, variables)
     n = min(len(a) for a in arrays)
     data = np.column_stack([(a[:n] - np.mean(a[:n])) / np.std(a[:n], ddof=1) for a in arrays])
     # Covariance = Correlation (data is standardized)
@@ -918,6 +983,7 @@ def _do_factor(cols: dict, args: dict) -> dict:
     eigenvalues = eigenvalues[idx]
     eigenvectors = eigenvectors[:, idx]
     n_comp = min(n_components, len(variables))
+    total_eigen = float(np.sum(eigenvalues))  # before truncation
     eigenvalues = eigenvalues[:n_comp]
     loadings = eigenvectors[:, :n_comp] * np.sqrt(eigenvalues)
     # Varimax rotation
@@ -940,7 +1006,7 @@ def _do_factor(cols: dict, args: dict) -> dict:
         loadings = L
     # Variance explained
     var_explained = [float(np.sum(loadings[:, i] ** 2)) for i in range(n_comp)]
-    total_var = float(np.sum(eigenvalues[:len(variables)]))
+    total_var = total_eigen
     result = {
         "components": [],
     }
@@ -960,13 +1026,13 @@ def _do_factor(cols: dict, args: dict) -> dict:
 
 def _do_reliability(cols: dict, args: dict) -> dict:
     """Cronbach's alpha (internal consistency reliability)."""
-    variables = args.get("v", [])
+    variables = _var_list(args.get("v", []))
     if not variables or len(variables) < 2:
         return {"e": "v (2+ item variables) required"}
     for var in variables:
         if var not in cols:
             return {"e": f"Variable '{var}' not found"}
-    arrays = [_arr(cols[v]) for v in variables]
+    arrays = _paired_arrays(cols, variables)
     n_items = len(arrays)
     n = min(len(a) for a in arrays)
     data = np.column_stack([a[:n] for a in arrays])
@@ -986,13 +1052,12 @@ def _do_reliability(cols: dict, args: dict) -> dict:
 
 def _do_roc(cols: dict, args: dict) -> dict:
     """ROC curve and AUC."""
-    a = args.get("a", "")
+    a = args.get("a", "") or args.get("o", "")
     v = args.get("v", "")
     pos_label = args.get("pos", 1)
     if not a or not v or a not in cols or v not in cols:
         return {"e": "a (binary outcome), v (predictor) required"}
-    y_true_raw = _arr(cols[a])
-    y_score_raw = _arr(cols[v])
+    y_true_raw, y_score_raw = _paired_arrays(cols, [a, v])
     n = min(len(y_true_raw), len(y_score_raw))
     y_true = np.array([1.0 if abs(x - pos_label) < 0.001 else 0.0 for x in y_true_raw[:n]])
     y_score = y_score_raw[:n]
@@ -1068,8 +1133,7 @@ def _do_survival(cols: dict, args: dict) -> dict:
         return {"e": "o (event indicator: 1=event, 0=censored) and v (time) required"}
     if o not in cols or v not in cols:
         return {"e": f"Variables not found: '{o}', '{v}'"}
-    time_vals = _arr(cols[v])
-    event_vals = _arr(cols[o])
+    time_vals, event_vals = _paired_arrays(cols, [v, o])
     n = min(len(time_vals), len(event_vals))
     time_vals = time_vals[:n]
     event_vals = event_vals[:n]
@@ -1270,8 +1334,7 @@ def _do_eval(cols: dict, args: dict) -> dict:
     pos_ref = args.get("pos_ref", 1)
     if not a or not v or a not in cols or v not in cols:
         return {"e": "a (reference standard), v (test result) required"}
-    ref = _arr(cols[a])
-    test = _arr(cols[v])
+    ref, test = _paired_arrays(cols, [a, v])
     n = min(len(ref), len(test))
     # Build 2x2
     TP = sum(1 for i in range(n) if abs(test[i] - pos_test) < 0.001 and abs(ref[i] - pos_ref) < 0.001)
@@ -1333,8 +1396,7 @@ def _do_blandaltman(cols: dict, args: dict) -> dict:
     v = args.get("v", "")  # method 2
     if not a or not v or a not in cols or v not in cols:
         return {"e": "a (method1), v (method2) required"}
-    m1 = _arr(cols[a])
-    m2 = _arr(cols[v])
+    m1, m2 = _paired_arrays(cols, [a, v])
     n = min(len(m1), len(m2))
     m1, m2 = m1[:n], m2[:n]
     diff = m1 - m2
@@ -1439,11 +1501,9 @@ def _do_evalue(cols: dict, args: dict) -> dict:
                 inv = 1.0 / ov if ov > 0 else float("inf")
                 e_val = inv + math.sqrt(inv * (inv - 1)) if inv > 1 else 1.0
                 return {"OR": ov, "E_value": _rnd(e_val),
-                        "E_lower": _rnd(0),
                         "note": "OR<=1: E-value computed on reciprocal (protective effect)"}
             e_val = ov + math.sqrt(ov * (ov - 1))
-            return {"OR": ov, "E_value": _rnd(e_val),
-                    "E_lower": _rnd(1 + math.sqrt(1 - 1/ov) if ov > 1 else 0)}
+            return {"OR": ov, "E_value": _rnd(e_val)}
         else:
             try:
                 rv = float(rr_val)
@@ -1463,8 +1523,7 @@ def _do_evalue(cols: dict, args: dict) -> dict:
     v = args.get("v", "")
     if not a or not v or a not in cols or v not in cols:
         return {"e": "a (exposure), v (outcome) for 2x2 data, or pass or=/rr= directly"}
-    exp = _arr(cols[a])
-    out = _arr(cols[v])
+    exp, out = _paired_arrays(cols, [a, v])
     n = min(len(exp), len(out))
     a_cell = sum(1 for i in range(n) if exp[i] == 1 and out[i] == 1)
     b_cell = sum(1 for i in range(n) if exp[i] == 1 and out[i] == 0)
@@ -1493,8 +1552,8 @@ def _do_poisson(cols: dict, args: dict) -> dict:
     for pv in predictors:
         if pv not in cols:
             return {"e": f"Predictor '{pv}' not found"}
-    y = _arr(cols[o])
-    X_cols = [_arr(cols[pv]) for pv in predictors]
+    _al = _paired_arrays(cols, [o] + list(predictors))
+    y, X_cols = _al[0], _al[1:]
     n_min = min(len(y), *(len(x) for x in X_cols))
     y = y[:n_min]
     X = _design_matrix([x[:n_min] for x in X_cols], add_intercept=True)
@@ -1542,7 +1601,7 @@ def _do_poisson(cols: dict, args: dict) -> dict:
             coefs.append({
                 "n": name, "B": _rnd(beta[i]), "SE": _rnd(se[i]),
                 "z": _rnd(z_vals[i]), "p": _rnd(p_vals[i]),
-                "IRR": _rnd(math.exp(beta[i])),
+                "IRR": _rnd(_safe_exp(beta[i])),
             })
     return {"n": n_min, "deviance": _rnd(dev), "null_deviance": _rnd(null_dev), "coef": coefs}
 
@@ -1563,12 +1622,23 @@ def _do_power(cols: dict, args: dict) -> dict:
 
     if test == "ttest":
         if calc == "n":
-            # Two-sample t-test sample size
+            # Two-sample t-test sample size: normal approx as start, then
+            # iterate exact noncentral-t power up to the target (the normal
+            # approximation alone underpowers by ~1 per group at d=0.5).
             z_alpha = norm.ppf(1 - alpha / 2)
             z_beta = norm.ppf(power_target)
-            n1 = (1 + 1/ratio) * ((z_alpha + z_beta) / d) ** 2
-            n2 = n1 * ratio
-            return {"n1": math.ceil(n1), "n2": math.ceil(n2), "n_total": math.ceil(n1 + n2),
+            n1 = max(2, math.ceil((1 + 1/ratio) * ((z_alpha + z_beta) / d) ** 2))
+            def _exact_power(nn1):
+                nn2 = nn1 * ratio
+                ncp = d * math.sqrt(nn1 * nn2 / (nn1 + nn2))
+                df_ = nn1 + nn2 - 2
+                t_crit = scipy_stats.t.ppf(1 - alpha / 2, df_)
+                return float(1 - scipy_stats.nct.cdf(t_crit, df_, ncp)
+                             + scipy_stats.nct.cdf(-t_crit, df_, ncp))
+            while _exact_power(n1) < power_target and n1 < 1000000:
+                n1 += 1
+            n2 = math.ceil(n1 * ratio)
+            return {"n1": n1, "n2": n2, "n_total": n1 + n2,
                     "d": d, "alpha": alpha, "power": power_target}
         else:
             # Power given n — honour caller n (n / n1 / n_per_group), default 30
@@ -1601,7 +1671,8 @@ def _do_power(cols: dict, args: dict) -> dict:
             n = max(n, 2)
             z_alpha = norm.ppf(1 - alpha / 2)
             se = math.sqrt(p0 * (1 - p0) / n + p1 * (1 - p1) / n)
-            z_power = (abs(p1 - p0) - z_alpha * math.sqrt(2 * p0 * (1 - p0) / n)) / se if se > 0 else 0
+            p_bar = (p0 + p1) / 2
+            z_power = (abs(p1 - p0) - z_alpha * math.sqrt(2 * p_bar * (1 - p_bar) / n)) / se if se > 0 else 0
             power = float(norm.cdf(z_power))
             return {"power": _rnd(power), "n_per_group": n, "p0": p0, "p1": p1, "alpha": alpha}
 
@@ -1609,10 +1680,19 @@ def _do_power(cols: dict, args: dict) -> dict:
         if calc == "n":
             z_alpha = norm.ppf(1 - alpha / 2) if alpha < 1 else 0
             z_beta = norm.ppf(power_target)
-            # f = sqrt(eta2/(1-eta2)) approximation for sample size
+            # Exact noncentral-F iteration (previous closed form was >7x off)
             f_val = d
-            n_per_group = 2 * (z_alpha + z_beta) ** 2 * groups / (f_val ** 2 * (groups - 1)) if f_val > 0 else 0
-            return {"n_per_group": math.ceil(n_per_group), "n_total": math.ceil(n_per_group * groups),
+            from scipy.stats import ncf as _ncf, f as _fdist
+            def _anova_power(n_pg):
+                lam = groups * n_pg * f_val ** 2
+                df1, df2 = groups - 1, groups * (n_pg - 1)
+                if df2 <= 0:
+                    return 0.0
+                return float(1 - _ncf.cdf(_fdist.ppf(1 - alpha, df1, df2), df1, df2, lam))
+            n_per_group = 2
+            while _anova_power(n_per_group) < power_target and n_per_group < 1000000:
+                n_per_group += 1
+            return {"n_per_group": n_per_group, "n_total": n_per_group * groups,
                     "groups": groups, "f": f_val, "alpha": alpha, "power": power_target}
         else:
             # Noncentral-F power given per-group n
@@ -1644,8 +1724,7 @@ def _do_dca(cols: dict, args: dict) -> dict:
     v = args.get("v", "")  # predicted probability
     if not a or not v or a not in cols or v not in cols:
         return {"e": "a (binary outcome), v (predicted probability) required"}
-    y = _arr(cols[a])
-    p_hat = _arr(cols[v])
+    y, p_hat = _paired_arrays(cols, [a, v])
     n = min(len(y), len(p_hat))
     y, p_hat = y[:n], p_hat[:n]
     # Threshold range
@@ -1682,8 +1761,8 @@ def _do_quantreg(cols: dict, args: dict) -> dict:
     for pv in predictors:
         if pv not in cols:
             return {"e": f"Predictor '{pv}' not found"}
-    y = _arr(cols[o])
-    X_cols = [_arr(cols[pv]) for pv in predictors]
+    _al = _paired_arrays(cols, [o] + list(predictors))
+    y, X_cols = _al[0], _al[1:]
     n = min(len(y), *(len(x) for x in X_cols))
     y, X = y[:n], _design_matrix([x[:n] for x in X_cols], add_intercept=True)
     k = X.shape[1]
@@ -1724,8 +1803,8 @@ def _do_negbin(cols: dict, args: dict) -> dict:
     for pv in predictors:
         if pv not in cols:
             return {"e": f"Predictor '{pv}' not found"}
-    y = _arr(cols[o])
-    X_cols = [_arr(cols[pv]) for pv in predictors]
+    _al = _paired_arrays(cols, [o] + list(predictors))
+    y, X_cols = _al[0], _al[1:]
     n = min(len(y), *(len(x) for x in X_cols))
     y, X = y[:n], _design_matrix([x[:n] for x in X_cols], add_intercept=True)
     k = X.shape[1]
@@ -1766,7 +1845,7 @@ def _do_negbin(cols: dict, args: dict) -> dict:
         if i < len(beta):
             coefs.append({"n": name, "B": _rnd(float(beta[i])), "SE": _rnd(float(se[i])),
                          "z": _rnd(float(z_vals[i])), "p": _rnd(p_vals[i]),
-                         "IRR": _rnd(math.exp(float(beta[i])))})
+                         "IRR": _rnd(_safe_exp(float(beta[i])))})
     return {"n": n, "alpha": _rnd(float(alpha)), "coef": coefs}
 
 
@@ -1787,9 +1866,7 @@ def _do_mediation(cols: dict, args: dict) -> dict:
         return {"e": "o (outcome Y), a (treatment X), v (mediator M) required"}
     if o not in cols or a not in cols or v not in cols:
         return {"e": f"Variables not found"}
-    Y = _arr(cols[o])
-    X = _arr(cols[a])
-    M = _arr(cols[v])
+    Y, X, M = _paired_arrays(cols, [o, a, v])
     n = min(len(Y), len(X), len(M))
     Y, X_var, M = Y[:n], X[:n], M[:n]
 
@@ -1855,8 +1932,8 @@ def _do_pscore(cols: dict, args: dict) -> dict:
     for pv in predictors:
         if pv not in cols:
             return {"e": f"Covariate '{pv}' not found"}
-    treat = _arr(cols[a])
-    X_cols = [_arr(cols[pv]) for pv in predictors]
+    _al = _paired_arrays(cols, [a] + list(predictors))
+    treat, X_cols = _al[0], _al[1:]
     n = min(len(treat), *(len(x) for x in X_cols))
     treat, X_cols = treat[:n], [x[:n] for x in X_cols]
 
@@ -1925,8 +2002,8 @@ def _do_gam(cols: dict, args: dict) -> dict:
     for pv in predictors:
         if pv not in cols:
             return {"e": f"Predictor '{pv}' not found"}
-    y = _arr(cols[o])
-    X_list = [_arr(cols[pv]) for pv in predictors]
+    _al = _paired_arrays(cols, [o] + list(predictors))
+    y, X_list = _al[0], _al[1:]
     n = min(len(y), *(len(x) for x in X_list))
     y, X_list = y[:n], [x[:n] for x in X_list]
     # Build natural cubic spline bases (truncated power basis)
@@ -1964,34 +2041,46 @@ def _do_zip(cols: dict, args: dict) -> dict:
     for pv in predictors:
         if pv not in cols:
             return {"e": f"Predictor '{pv}' not found"}
-    y = _arr(cols[o])
-    X_cols = [_arr(cols[pv]) for pv in predictors]
+    _al = _paired_arrays(cols, [o] + list(predictors))
+    y, X_cols = _al[0], _al[1:]
     n = min(len(y), *(len(x) for x in X_cols))
     y, X = y[:n], _design_matrix([x[:n] for x in X_cols], add_intercept=True)
     k = X.shape[1]
-    # EM for ZIP
-    # Poisson part
+    # EM for ZIP: E-step posterior structural-zero prob; M-steps are
+    # weighted Poisson IRLS (log link) and logistic IRLS. (The previous
+    # linear-least-squares M-steps fit neither model.)
     beta_p = np.linalg.lstsq(X, np.log(np.maximum(y, 0.1)), rcond=None)[0]
-    # Zero-inflation part (logistic)
     gamma = np.zeros(k)
-    is_zero = (y < 0.5).astype(float)
-    # Simple alternating EM (5 iterations)
-    for _ in range(5):
-        # E-step: probability of being structural zero given y=0
-        mu_p = np.exp(X @ beta_p)
-        mu_p = np.clip(mu_p, 1e-10, 1e10)
-        pi_z = 1 / (1 + np.exp(-X @ gamma))
-        pi_z = np.clip(pi_z, 1e-10, 1 - 1e-10)
-        # Posterior prob structural zero for y=0 cases
-        tau_z = np.where(y < 0.5, pi_z / (pi_z + (1 - pi_z) * np.exp(-mu_p)), 1e-10)
-        # M-step: update Poisson part (weighted by structural non-zeros)
-        w_p = 1 - tau_z
-        w_p = np.clip(w_p, 0.01, 1.0)
-        XTWX = X.T @ np.diag(w_p) @ X
-        XTWy = X.T @ (w_p * y)
-        beta_p = np.linalg.lstsq(XTWX, XTWy, rcond=None)[0]
-        # M-step: update zero-inflation part
-        gamma = np.linalg.lstsq(X.T @ X, X.T @ tau_z, rcond=None)[0]
+    gamma[0] = -2.0  # start from low structural-zero rate
+    for _ in range(100):
+        beta_old, gamma_old = beta_p.copy(), gamma.copy()
+        mu_p = np.clip(np.exp(np.clip(X @ beta_p, -30, 30)), 1e-10, 1e10)
+        pi_z = np.clip(1 / (1 + np.exp(-np.clip(X @ gamma, -30, 30))), 1e-10, 1 - 1e-10)
+        tau_z = np.where(y < 0.5, pi_z / (pi_z + (1 - pi_z) * np.exp(-mu_p)), 0.0)
+        # M-step Poisson: weighted IRLS with weights (1 - tau)
+        w_p = np.clip(1 - tau_z, 0.0, 1.0)
+        for _irls in range(25):
+            eta = np.clip(X @ beta_p, -30, 30)
+            mu = np.clip(np.exp(eta), 1e-10, 1e10)
+            W = w_p * mu
+            z = eta + (y - mu) / mu
+            beta_new = np.linalg.lstsq(X.T @ np.diag(W) @ X, X.T @ (W * z), rcond=None)[0]
+            if np.max(np.abs(beta_new - beta_p)) < 1e-8:
+                beta_p = beta_new; break
+            beta_p = beta_new
+        # M-step zero-inflation: logistic IRLS on fractional tau
+        for _irls in range(25):
+            eta = np.clip(X @ gamma, -30, 30)
+            mu = np.clip(1 / (1 + np.exp(-eta)), 1e-10, 1 - 1e-10)
+            W = mu * (1 - mu)
+            z = eta + (tau_z - mu) / W
+            gamma_new = np.linalg.lstsq(X.T @ np.diag(W) @ X, X.T @ (W * z), rcond=None)[0]
+            if np.max(np.abs(gamma_new - gamma)) < 1e-8:
+                gamma = gamma_new; break
+            gamma = gamma_new
+        if (np.max(np.abs(beta_p - beta_old)) < 1e-7
+                and np.max(np.abs(gamma - gamma_old)) < 1e-7):
+            break
     mu_final = np.exp(X @ beta_p)
     pi_final = 1 / (1 + np.exp(-X @ gamma))
     zero_prob = float(np.mean(pi_final))
@@ -1999,11 +2088,11 @@ def _do_zip(cols: dict, args: dict) -> dict:
     poisson_coef = []
     for i, nm in enumerate(names):
         if i < len(beta_p):
-            poisson_coef.append({"n": nm, "B": _rnd(float(beta_p[i])), "IRR": _rnd(math.exp(float(beta_p[i])))})
+            poisson_coef.append({"n": nm, "B": _rnd(float(beta_p[i])), "IRR": _rnd(_safe_exp(float(beta_p[i])))})
     zi_coef = []
     for i, nm in enumerate(names):
         if i < len(gamma):
-            zi_coef.append({"n": nm, "B": _rnd(float(gamma[i])), "OR": _rnd(math.exp(float(gamma[i])))})
+            zi_coef.append({"n": nm, "B": _rnd(float(gamma[i])), "OR": _rnd(_safe_exp(float(gamma[i])))})
     return {"n": n, "zero_prob": _rnd(float(zero_prob)), "poisson": poisson_coef, "zero_infl": zi_coef}
 
 
@@ -2021,8 +2110,8 @@ def _do_lasso(cols: dict, args: dict) -> dict:
     for pv in predictors:
         if pv not in cols:
             return {"e": f"Predictor '{pv}' not found"}
-    y = _arr(cols[o])
-    X_cols = [_arr(cols[pv]) for pv in predictors]
+    _al = _paired_arrays(cols, [o] + list(predictors))
+    y, X_cols = _al[0], _al[1:]
     n = min(len(y), *(len(x) for x in X_cols))
     y, X_list = y[:n], [x[:n] for x in X_cols]
     # Standardize
@@ -2113,8 +2202,8 @@ def _do_beta(cols: dict, args: dict) -> dict:
     for pv in predictors:
         if pv not in cols:
             return {"e": f"Predictor '{pv}' not found"}
-    y = _arr(cols[o])
-    X_cols = [_arr(cols[pv]) for pv in predictors]
+    _al = _paired_arrays(cols, [o] + list(predictors))
+    y, X_cols = _al[0], _al[1:]
     n = min(len(y), *(len(x) for x in X_cols))
     y, X = y[:n], _design_matrix([x[:n] for x in X_cols], add_intercept=True)
     # Beta regression requires y in (0,1): clip boundary values and note it.
@@ -2125,11 +2214,12 @@ def _do_beta(cols: dict, args: dict) -> dict:
     eta = np.log(y / (1 - y))
     beta = np.linalg.lstsq(X, eta, rcond=None)[0]
     for _ in range(30):
-        mu = 1 / (1 + np.exp(-X @ beta))
+        eta_cur = X @ beta
+        mu = 1 / (1 + np.exp(-eta_cur))
         mu = np.clip(mu, 0.001, 0.999)
         # Working weights for beta regression: mu*(1-mu)
         W = np.diag(mu * (1 - mu))
-        z = eta + (y - mu) / (mu * (1 - mu))
+        z = eta_cur + (y - mu) / (mu * (1 - mu))
         try:
             beta_new = np.linalg.lstsq(X.T @ W @ X, X.T @ W @ z, rcond=None)[0]
         except np.linalg.LinAlgError:
@@ -2154,7 +2244,7 @@ def _do_beta(cols: dict, args: dict) -> dict:
         if i < len(beta):
             coefs.append({"n": nm, "B": _rnd(float(beta[i])), "SE": _rnd(float(se[i])),
                          "z": _rnd(float(z_vals[i])), "p": _rnd(p_vals[i]),
-                         "OR": _rnd(math.exp(float(beta[i])))})
+                         "OR": _rnd(_safe_exp(float(beta[i])))})
     # Pseudo R²
     ll_full = float(np.sum(y * np.log(mu) + (1 - y) * np.log(1 - mu)))
     ll_null = float(np.sum(y * np.log(np.mean(y)) + (1 - y) * np.log(1 - np.mean(y))))
@@ -2205,13 +2295,13 @@ def _do_omega(cols: dict, args: dict) -> dict:
     (one dominant factor). Verify with the 'factor' action first; if the
     scale is multidimensional, omega_hierarchical here is optimistic.
     """
-    variables = args.get("v", [])
+    variables = _var_list(args.get("v", []))
     if not variables or len(variables) < 2:
         return {"e": "v (2+ item variables) required"}
     for var in variables:
         if var not in cols:
             return {"e": f"Variable '{var}' not found"}
-    arrays = [_arr(cols[v]) for v in variables]
+    arrays = _paired_arrays(cols, variables)
     n = min(len(a) for a in arrays)
     data = np.column_stack([a[:n] for a in arrays])
     # Omega = (sum of loadings)² / ((sum loadings)² + sum(unique variances))
@@ -2455,7 +2545,7 @@ PSPP_SCHEMA = {
             },
             "g": {
                 "type": "array",
-                "items": {"type": "number"},
+                "items": {"type": ["number", "string"]},
                 "description": "Group labels [g1,g2] for two-sample tests.",
             },
             "o": {
@@ -2528,7 +2618,25 @@ PSPP_SCHEMA = {
 # Registry
 # ═══════════════════════════════════════════════════════════════════
 
-from tools.registry import registry
+try:
+    from tools.registry import registry
+except ImportError:  # standalone use outside Hermes: minimal in-memory registry
+    import types as _types
+
+    class _FallbackRegistry:
+        def __init__(self):
+            self._entries = {}
+
+        def register(self, name=None, toolset=None, schema=None, handler=None,
+                     check_fn=None, emoji=None, **kw):
+            self._entries[name] = _types.SimpleNamespace(
+                name=name, toolset=toolset, schema=schema, handler=handler,
+                check_fn=check_fn, emoji=emoji, is_async=False)
+
+        def get_entry(self, name):
+            return self._entries.get(name)
+
+    registry = _FallbackRegistry()
 
 registry.register(
     name="pspp",

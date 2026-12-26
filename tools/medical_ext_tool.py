@@ -169,14 +169,14 @@ def _surv_km(args: dict) -> str:
             hi = {str(k): _f(v) for k, v in ci.iloc[:, 1].items()}
             et = km.event_table
             at_risk_last = int(et["at_risk"].iloc[-1]) if "at_risk" in et else None
-            out["g"][glabel[gi]] = {
+            entry = {
                 "n": int(mask.sum()),
                 "median": _f(km.median_survival_time_),
                 "at_risk": at_risk_last,
-                "surv": surv,
-                "lo": lo,
-                "hi": hi,
             }
+            if not args.get("compact"):
+                entry.update({"surv": surv, "lo": lo, "hi": hi})
+            out["g"][glabel[gi]] = entry
         # Log-rank across groups
         if len(groups) == 2:
             a, b = groups
@@ -184,13 +184,16 @@ def _surv_km(args: dict) -> str:
             res = _lf_stat.logrank_test(
                 T[ma], T[mb], event_observed_A=E[ma], event_observed_B=E[mb]
             )
-            out["logrank"] = {"z": _f(res.test_statistic), "p": _f(res.p_value),
+            out["logrank"] = {"chi2": _f(res.test_statistic), "df": 1,
+                              "z": _f(math.sqrt(res.test_statistic)),
+                              "p": _f(res.p_value),
                               "g1": glabel[a], "g2": glabel[b]}
         else:
             try:
                 res = _lf_stat.multivariate_logrank_test(T, codes, E)
-                out["logrank"] = {"z": _f(res.test_statistic), "p": _f(res.p_value),
-                                  "k": len(groups)}
+                out["logrank"] = {"chi2": _f(res.test_statistic),
+                                  "df": len(groups) - 1,
+                                  "p": _f(res.p_value), "k": len(groups)}
             except Exception:
                 pass
     else:
@@ -201,10 +204,13 @@ def _surv_km(args: dict) -> str:
         out = {
             "n": int(len(T)),
             "median": _f(km.median_survival_time_),
-            "surv": {str(k): _f(v) for k, v in ts.items()},
-            "lo": {str(k): _f(v) for k, v in ci.iloc[:, 0].items()},
-            "hi": {str(k): _f(v) for k, v in ci.iloc[:, 1].items()},
         }
+        if not args.get("compact"):
+            out.update({
+                "surv": {str(k): _f(v) for k, v in ts.items()},
+                "lo": {str(k): _f(v) for k, v in ci.iloc[:, 0].items()},
+                "hi": {str(k): _f(v) for k, v in ci.iloc[:, 1].items()},
+            })
         et = km.event_table
         if "at_risk" in et:
             out["at_risk"] = int(et["at_risk"].iloc[-1])
@@ -291,7 +297,9 @@ def _surv_logrank(args: dict) -> str:
     res = _lf_stat.logrank_test(
         T[ma], T[mb], event_observed_A=E[ma], event_observed_B=E[mb]
     )
-    return _ok({"z": _f(res.test_statistic), "p": _f(res.p_value),
+    return _ok({"chi2": _f(res.test_statistic), "df": 1,
+                "z": _f(math.sqrt(res.test_statistic)),
+                "p": _f(res.p_value),
                 "g1": labels[0], "g2": labels[1],
                 "n1": int(ma.sum()), "n2": int(mb.sum())})
 
@@ -461,7 +469,9 @@ def _power_ttest(args: dict) -> str:
                             power=power, ratio=ratio, alternative=alt)
     except Exception as e:
         return _err(f"ttest solve failed: {type(e).__name__}: {e}")
-    return _ok({"nobs1": _f(val) if nobs1 is None else _f(nobs1),
+    n_solved = val if nobs1 is None else nobs1
+    return _ok({"nobs1": _f(n_solved),
+                "nobs1_ceil": int(math.ceil(n_solved - 1e-9)),
                 "effect_size": _f(val) if es is None else _f(es),
                 "power": _f(val) if power is None else _f(power),
                 "alpha": _f(alpha), "ratio": _f(ratio), "alt": alt})
@@ -488,7 +498,9 @@ def _power_anova(args: dict) -> str:
                             power=power, k_groups=k)
     except Exception as e:
         return _err(f"anova solve failed: {type(e).__name__}: {e}")
-    return _ok({"nobs": _f(val) if nobs is None else _f(nobs),
+    n_solved = val if nobs is None else nobs
+    return _ok({"nobs": _f(n_solved),
+                "nobs_ceil": int(math.ceil(n_solved - 1e-9)),
                 "effect_size": _f(val) if es is None else _f(es),
                 "power": _f(val) if power is None else _f(power),
                 "alpha": _f(alpha), "k_groups": k})
@@ -527,8 +539,10 @@ def _power_prop(args: dict) -> str:
     # NOTE (2026-10-26 fix): the original returned _f(power) here, i.e. the
     # *input* power (None when solving for power), so solve-power returned
     # power: null. Return the solved value like _power_ttest/_power_anova do.
+    n_solved = val if nobs is None else nobs
     return _ok({"effect_size": _f(es),
-                "nobs1": _f(val) if nobs is None else _f(nobs),
+                "nobs1": _f(n_solved),
+                "nobs1_ceil": int(math.ceil(n_solved - 1e-9)),
                 "power": _f(val) if power is None else _f(power),
                 "alpha": _f(alpha), "p1": _f(p1), "p2": _f(p2),
                 "ratio": _f(ratio)})
@@ -564,7 +578,7 @@ def medical_ext_run(
     p: Optional[List[str]] = None,
     # meta/power params passed as JSON string or via individual kwargs
     n=None, pw=None, a=None, ratio=None, alt=None, f=None, k=None,
-    p1=None, p2=None, d_es=None, **meta_power_extra
+    p1=None, p2=None, d_es=None, compact=False, **meta_power_extra
 ) -> str:
     """Dispatch to the appropriate analysis sub-handler.
 
@@ -590,7 +604,7 @@ def medical_ext_run(
                 pass
 
     args = {
-        "d": d, "t": t, "e": e, "g": g,
+        "d": d, "t": t, "e": e, "g": g, "compact": bool(compact),
         "p": p if isinstance(p, list) else [p],
         **mp,
     }
@@ -711,7 +725,25 @@ MEDICAL_EXT_SCHEMA = {
 # Registry
 # ═══════════════════════════════════════════════════════════════════
 
-from tools.registry import registry  # noqa: E402
+try:
+    from tools.registry import registry
+except ImportError:  # standalone use outside Hermes: minimal in-memory registry
+    import types as _types
+
+    class _FallbackRegistry:
+        def __init__(self):
+            self._entries = {}
+
+        def register(self, name=None, toolset=None, schema=None, handler=None,
+                     check_fn=None, emoji=None, **kw):
+            self._entries[name] = _types.SimpleNamespace(
+                name=name, toolset=toolset, schema=schema, handler=handler,
+                check_fn=check_fn, emoji=emoji, is_async=False)
+
+        def get_entry(self, name):
+            return self._entries.get(name)
+
+    registry = _FallbackRegistry()
 
 registry.register(
     name="medical_ext",

@@ -10,8 +10,9 @@ verify, and invoke them.
 
 - A Python 3.10+ virtualenv (the hermes-agent `.venv` is the usual target).
 - The hermes-agent repo at `~/hermes-agent` (or any checkout where `tools/`
-  and `toolsets.py` live). If you only want to *test* the tools standalone,
-  you still need `tools/registry.py` importable (see §4).
+  and `toolsets.py` live). To *test* the tools standalone, no Hermes
+  checkout is needed: each tool module falls back to a minimal in-memory
+  registry when `tools.registry` is not importable (see §4).
 
 ## 2. Install dependencies
 
@@ -50,12 +51,15 @@ the agent only when their toolset is enabled for the active platform.
 ## 4. Verify (standalone, no Hermes needed)
 
 ```bash
-cd <this-repo>/tools
+cd <this-repo>
 python3 -c "
-import importlib, tools.registry as reg
-for m in ['pspp_tool','statsmodels_tool','sem_tool','irt_tool','medical_ext_tool']:
-    importlib.import_module(m)
-e = reg.registry.get_entry('medical_ext')
+import sys; sys.path.insert(0, 'tools')
+import importlib
+mods = {m: importlib.import_module(m) for m in
+        ['pspp_tool','statsmodels_tool','sem_tool','irt_tool','medical_ext_tool']}
+# Standalone: each module falls back to a minimal in-memory registry.
+# Inside Hermes the real tools.registry is used instead.
+e = mods['medical_ext_tool'].registry.get_entry('medical_ext')
 print('medical_ext registered:', e is not None, '| toolset:', e.toolset)
 print('check_fn passes:', e.check_fn())
 "

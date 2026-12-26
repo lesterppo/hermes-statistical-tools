@@ -368,7 +368,25 @@ SEM_SCHEMA = {
 # Registry
 # ═══════════════════════════════════════════════════════════════════
 
-from tools.registry import registry
+try:
+    from tools.registry import registry
+except ImportError:  # standalone use outside Hermes: minimal in-memory registry
+    import types as _types
+
+    class _FallbackRegistry:
+        def __init__(self):
+            self._entries = {}
+
+        def register(self, name=None, toolset=None, schema=None, handler=None,
+                     check_fn=None, emoji=None, **kw):
+            self._entries[name] = _types.SimpleNamespace(
+                name=name, toolset=toolset, schema=schema, handler=handler,
+                check_fn=check_fn, emoji=emoji, is_async=False)
+
+        def get_entry(self, name):
+            return self._entries.get(name)
+
+    registry = _FallbackRegistry()
 
 registry.register(
     name="sem",

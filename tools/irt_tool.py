@@ -153,9 +153,13 @@ def _validate_binary(data: np.ndarray) -> np.ndarray:
     if len(finite) == 0:
         return data
     unique = np.unique(finite)
-    if len(unique) <= 2:
-        if min(unique) == 1 and max(unique) == 2:
-            data = np.where(~np.isnan(data), data - 1, data)
+    if len(unique) <= 2 and len(unique) and min(unique) == 1 and max(unique) == 2:
+        data = np.where(~np.isnan(data), data - 1, data)
+        unique = np.unique(data[~np.isnan(data)])
+    if not set(unique.tolist()) <= {0.0, 1.0}:
+        raise ValueError(
+            "binary IRT models require 0/1 (or 1/2) item responses; "
+            f"got {sorted(unique.tolist())}")
     return data
 
 
@@ -541,8 +545,8 @@ def _action_ctt(args: dict) -> str:
         return _err("irt_ctt requires 'd' (CSV data)")
 
     _ensure_irt()
-    data = _validate_binary(_parse_matrix(d))
-    data = _prepare_for_girth(data)
+    # CTT accepts polytomous items: no binary validation here
+    data = _prepare_for_girth(_parse_matrix(d))
     n_items = data.shape[1]
     n_people = data.shape[0]
 
@@ -718,7 +722,25 @@ IRT_SCHEMA = {
 # Registry
 # ═══════════════════════════════════════════════════════════════════
 
-from tools.registry import registry
+try:
+    from tools.registry import registry
+except ImportError:  # standalone use outside Hermes: minimal in-memory registry
+    import types as _types
+
+    class _FallbackRegistry:
+        def __init__(self):
+            self._entries = {}
+
+        def register(self, name=None, toolset=None, schema=None, handler=None,
+                     check_fn=None, emoji=None, **kw):
+            self._entries[name] = _types.SimpleNamespace(
+                name=name, toolset=toolset, schema=schema, handler=handler,
+                check_fn=check_fn, emoji=emoji, is_async=False)
+
+        def get_entry(self, name):
+            return self._entries.get(name)
+
+    registry = _FallbackRegistry()
 
 registry.register(
     name="irt",

@@ -470,6 +470,10 @@ def _action_gee_ord(args: dict) -> str:
             return _err(f"exog column '{c}' not in data")
 
     y, X, groups, n = _clean_arrays(df, endog, exog, grp)
+    # OrdinalGEE estimates its own thresholds: an intercept column makes the
+    # model unidentifiable and statsmodels returns all-NaN parameters.
+    if "const" in X.columns:
+        X = X.drop(columns=["const"])
 
     model = _sm.OrdinalGEE(
         y.astype(int), X, groups=groups, cov_struct=_COV_MAP[cov_struct]()
@@ -829,7 +833,25 @@ STATSMODELS_SCHEMA = {
 # Registry
 # ═══════════════════════════════════════════════════════════════════
 
-from tools.registry import registry
+try:
+    from tools.registry import registry
+except ImportError:  # standalone use outside Hermes: minimal in-memory registry
+    import types as _types
+
+    class _FallbackRegistry:
+        def __init__(self):
+            self._entries = {}
+
+        def register(self, name=None, toolset=None, schema=None, handler=None,
+                     check_fn=None, emoji=None, **kw):
+            self._entries[name] = _types.SimpleNamespace(
+                name=name, toolset=toolset, schema=schema, handler=handler,
+                check_fn=check_fn, emoji=emoji, is_async=False)
+
+        def get_entry(self, name):
+            return self._entries.get(name)
+
+    registry = _FallbackRegistry()
 
 registry.register(
     name="statsmodels",
