@@ -293,7 +293,9 @@ def _surv_logrank(args: dict) -> str:
     if len(uniques) != 2:
         return _err(f"logrank needs exactly 2 groups, found {len(uniques)}: {list(uniques)}")
     labels = [str(u) for u in uniques]
-    ma, mb = (codes == 0), (codes == 1)
+    # Complete cases only: n1/n2 must not count rows dropped for missing T/E
+    complete = np.isfinite(T) & np.isfinite(E) & (codes >= 0)
+    ma, mb = (codes == 0) & complete, (codes == 1) & complete
     res = _lf_stat.logrank_test(
         T[ma], T[mb], event_observed_A=E[ma], event_observed_B=E[mb]
     )

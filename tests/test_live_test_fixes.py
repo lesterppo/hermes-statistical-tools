@@ -208,3 +208,11 @@ def test_power_anova_exact():
     k = J(pspp_run(t="power", d="x\n1\n", power_test="anova",
                    es_val=0.25, k=3, alpha=0.05))["k"]
     assert k["n_per_group"] == 53 and k["n_total"] == 159
+
+
+def test_logrank_na_row_not_counted():
+    from medical_ext_tool import medical_ext_run
+    na = "T,E,arm\nNA,1,0\n5,1,0\n8,1,0\n12,0,0\n20,1,1\n25,1,1\n30,0,1\n"
+    out = J(medical_ext_run(action="logrank", d=na, t="T", e="E", g="arm"))
+    assert out["n1"] == 3 and out["n2"] == 3
+    assert abs(out["chi2"] - 2.469388) < 1e-4
